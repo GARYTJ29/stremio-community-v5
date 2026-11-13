@@ -111,6 +111,10 @@ local state = {
     external_sub_watch = false, -- True when waiting for external subs
     external_sub_timer = nil,   -- Timer for external sub window
     last_sub_count = 0,         -- Track count to detect new subs
+    -- Addon subtitles are sub-added (unselected) whenever the addon answers,
+    -- often after the 10s watch. Until the user picks a subtitle themselves,
+    -- re-run automatic selection whenever new subtitle tracks arrive.
+    late_sub_upgrade = false,
     language_alias_index = {},  -- raw alias -> full comma-separated alias group
     language_alias_group_count = 0,
     trace_sequence = 0,
@@ -960,6 +964,22 @@ local function select_forced_sub_only(track_list)
     return nil
 end
 
+-- Automatic subtitle policy for a track list (no persistence, mode ~= "off").
+local function select_automatic_sub(track_list)
+    if state.subtitle_mode == "forced" then
+        return select_forced_sub_only(track_list)
+    end
+    return select_forced_sub_for_native(track_list) or select_best_track("sub", track_list)
+end
+
+local function count_sub_tracks(track_list)
+    local count = 0
+    for _, track in ipairs(track_list or {}) do
+        if track.type == "sub" then count = count + 1 end
+    end
+    return count
+end
+
 --------------------------------------------------------------------------------
 -- 9. DEFENSE MECHANISM
 --------------------------------------------------------------------------------
@@ -999,6 +1019,10 @@ local function defend_subtitle(name, value)
         trace("property-change", { property = "sid", value = value, classification = "ignored:automatic-selection" })
     else
         trace("property-change", { property = "sid", value = value, classification = "saved:user-policy" })
+        if state.late_sub_upgrade then
+            state.late_sub_upgrade = false
+            trace("late-sub-upgrade-stopped", { reason = "user-selection", sid = value })
+        end
         queue_save("sub", value)
     end
 end
@@ -1379,6 +1403,7 @@ local function on_start_file()
     state.auto_change_in_progress.sid = false
     state.saved_sub_match_quality = nil
     state.track_list_defense_guard = false
+    state.late_sub_upgrade = false
 
     if state.pending_save then
         trace("timer-cancelled", { timer_id = state.pending_save_timer_id, kind = "persistence-save", reason = "start-file" })
@@ -1433,6 +1458,7 @@ local function on_end_file(event)
         state.external_sub_timer_id = nil
     end
     state.external_sub_watch = false
+    state.late_sub_upgrade = false
     state.waiting_for_saved_sub = false
     state.saved_sub_match_quality = nil
     state.track_list_defense_guard = false
@@ -1537,23 +1563,20 @@ local function on_file_loaded()
     elseif state.subtitle_mode == "off" then
         state.best_sid = "no"
     else
-        if state.subtitle_mode == "forced" then
-            state.best_sid = select_forced_sub_only(track_list)
-        else
-            state.best_sid = select_forced_sub_for_native(track_list)
-            if not state.best_sid then
-                state.best_sid = select_best_track("sub", track_list)
-            end
-        end
+        state.best_sid = select_automatic_sub(track_list)
     end
-    
+
     if state.best_sid then
         set_sid_safe(state.best_sid)
     end
-    
+
+    -- Baseline for detecting subtitle tracks added later (addon subs).
+    state.last_sub_count = count_sub_tracks(track_list)
+    state.late_sub_upgrade = state.subtitle_mode ~= "off" and not stored_sid
+
     -- Activate defense
     activate_defense(true)
-    
+
     -- If no subtitle found, start watching for external subs
     if (not state.best_sid or state.waiting_for_saved_sub) and
         (state.subtitle_mode ~= "off" or state.waiting_for_saved_sub) then
@@ -1561,13 +1584,7 @@ local function on_file_loaded()
         log_info("Waiting for external subs (" .. EXTERNAL_SUB_TIMEOUT .. "s): " .. watch_reason)
         state.external_sub_watch = true
         trace("external-sub-watch-start", { reason = watch_reason, timeout = EXTERNAL_SUB_TIMEOUT })
-        -- Count only subtitle tracks, not all tracks
-        local initial_sub_count = 0
-        for _, t in ipairs(track_list) do
-            if t.type == "sub" then initial_sub_count = initial_sub_count + 1 end
-        end
-        state.last_sub_count = initial_sub_count
-        
+
         -- Set timeout to stop watching
         if state.external_sub_timer then
             trace("timer-cancelled", { timer_id = state.external_sub_timer_id, kind = "external-subtitle-timeout", reason = "replaced" })
@@ -1615,14 +1632,46 @@ local function on_track_list_change(name, track_list)
         trace("defense-rearmed", { reason = "track-list-change", best_sid = state.best_sid })
         activate_defense(true)
     end
-    if not state.external_sub_watch or not track_list then return end
-    
-    -- Count current subtitle tracks
-    local sub_count = 0
-    for _, track in ipairs(track_list) do
-        if track.type == "sub" then sub_count = sub_count + 1 end
+    if not track_list or not state.file_active then return end
+    if not state.external_sub_watch and not state.late_sub_upgrade then return end
+
+    local sub_count = count_sub_tracks(track_list)
+    if sub_count < state.last_sub_count then
+        -- Tracks were removed; re-baseline so later additions are detected.
+        state.last_sub_count = sub_count
+        return
     end
-    
+
+    -- Late arrival after the initial watch: upgrade the automatic choice if a
+    -- new track now ranks best. Stops once the user picks a subtitle.
+    if not state.external_sub_watch then
+        if sub_count == state.last_sub_count then return end
+        local previous_sub_count = state.last_sub_count
+        state.last_sub_count = sub_count
+        local run_id = begin_selection_run("late-external-track", {
+            previous_sub_count = previous_sub_count,
+            current_sub_count = sub_count,
+            current_sid = state.best_sid,
+        })
+        local new_sid = select_automatic_sub(track_list)
+        local changed = new_sid ~= nil and not track_ids_equal(new_sid, state.best_sid)
+        if changed then
+            log_info("Late external sub #" .. tostring(new_sid) .. " outranks #" .. tostring(state.best_sid))
+            state.best_sid = new_sid
+            state.selection_phase = "selector-settle"
+            set_sid_safe(new_sid)
+            activate_defense(true)
+            trace("late-external-sub-selected", { sid = new_sid, previous_sub_count = previous_sub_count, current_sub_count = sub_count })
+            schedule_track_snapshot("late-external-sub-selected")
+        end
+        finish_selection_run(run_id, changed and "late-external-sub-selected" or "no-change", {
+            sid = new_sid,
+            previous_sub_count = previous_sub_count,
+            current_sub_count = sub_count,
+        })
+        return
+    end
+
     -- If new subs appeared, re-evaluate
     if sub_count > state.last_sub_count then
         local previous_sub_count = state.last_sub_count
@@ -1654,22 +1703,19 @@ local function on_track_list_change(name, track_list)
         end
 
         -- Keep an existing fallback selected while waiting for the saved track.
-        if not new_sid and not state.best_sid then
-            if state.subtitle_mode == "forced" then
-                new_sid = select_forced_sub_only(track_list)
-            else
-                new_sid = select_forced_sub_for_native(track_list)
-                if not new_sid then
-                    new_sid = select_best_track("sub", track_list)
-                end
-            end
+        if not new_sid and not state.best_sid and state.subtitle_mode ~= "off" then
+            new_sid = select_automatic_sub(track_list)
         end
-        
+
         if new_sid then
             log_info("Found suitable external sub #" .. tostring(new_sid))
             state.best_sid = new_sid
             state.selection_phase = "selector-settle"
             set_sid_safe(new_sid)
+            if saved_sub_restored then
+                -- The user's own saved subtitle is now in place.
+                state.late_sub_upgrade = false
+            end
             if saved_sub_restored or not state.waiting_for_saved_sub then
                 state.external_sub_watch = false
                 if state.external_sub_timer then
@@ -1870,6 +1916,7 @@ local function update_config(json_data)
         state.track_list_defense_guard = false
         state.waiting_for_saved_sub = false
         state.external_sub_watch = false
+        state.late_sub_upgrade = false
         if state.external_sub_timer then
             trace("timer-cancelled", { timer_id = state.external_sub_timer_id, kind = "external-subtitle-timeout", reason = "disabled" })
             state.external_sub_timer:kill()
@@ -1932,17 +1979,16 @@ local function update_config(json_data)
     if not state.best_sid then
         if state.subtitle_mode == "off" then
             state.best_sid = "no"
-        elseif state.subtitle_mode == "forced" then
-            state.best_sid = select_forced_sub_only(track_list)
         else
-            state.best_sid = select_forced_sub_for_native(track_list)
-            if not state.best_sid then
-                state.best_sid = select_best_track("sub", track_list)
-            end
+            state.best_sid = select_automatic_sub(track_list)
         end
     end
     if state.best_sid then
         set_sid_safe(state.best_sid)
+    end
+    if state.file_active then
+        state.last_sub_count = count_sub_tracks(track_list)
+        state.late_sub_upgrade = state.subtitle_mode ~= "off" and not stored_sid
     end
     
     -- Restore defense
