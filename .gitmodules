@@ -1,4 +1,4 @@
 [submodule "deps/libmpv"]
 	path = deps/libmpv
-	url = https://github.com/Zaarrg/libmpv
+	url = https://github.com/GARYTJ29/libmpv
 	branch = master

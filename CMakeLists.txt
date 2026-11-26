@@ -96,6 +96,19 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE DEBUG_LOG)
 
+# DLSS frame generation bridge (loaded by libmpv's vf_dlssfg at runtime, x64 only).
+# Skipped with a warning when the DLSS SDK hasn't been fetched.
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    add_subdirectory(src/fg)
+    if(TARGET stremio_fg)
+        add_dependencies(${PROJECT_NAME} stremio_fg)
+        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:stremio_fg>
+                $<TARGET_FILE_DIR:${PROJECT_NAME}>)
+    endif()
+endif()
+
 # Copy MPV DLL
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

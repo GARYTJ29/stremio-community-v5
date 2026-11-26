@@ -1,9 +1,9 @@
 /*
-*   SVP LIVE TOGGLE STYLES
+*   FRAME GENERATION BUTTON STYLES
 *   Sized to sit in the player control bar next to the stock buttons.
 */
 
-#kai-svp-toggle {
+#kai-fg-toggle {
     flex: 0 1 auto;
     display: flex;
     align-items: center;
@@ -23,43 +23,47 @@
     transition: opacity 0.15s ease-out, color 0.15s ease-out;
 }
 
-/* No VapourSynth, or no profile applied yet: nothing to toggle. */
-#kai-svp-toggle[data-svp="unavailable"] {
+/* No nvngx_dlssg.dll / unsupported GPU, or no profile applied yet. */
+#kai-fg-toggle[data-fg="unavailable"] {
     display: none;
 }
 
-#kai-svp-toggle:hover {
+#kai-fg-toggle:hover {
     opacity: 0.8;
 }
 
-#kai-svp-toggle[data-svp="on"] {
+#kai-fg-toggle[data-fg="2"],
+#kai-fg-toggle[data-fg="3"] {
     opacity: 1;
     color: var(--tertiary-accent-color, #8a5aff);
 }
 
-#kai-svp-toggle[data-svp="on"]:hover {
+#kai-fg-toggle[data-fg="2"]:hover,
+#kai-fg-toggle[data-fg="3"]:hover {
     opacity: 0.85;
 }
 
 /* The d-pad focuses control-bar items programmatically, so the ring is the only
    thing that says where it is. */
-#kai-svp-toggle:focus {
+#kai-fg-toggle:focus {
     opacity: 1;
     box-shadow: inset 0 0 0 0.2rem currentColor;
 }
 
-#kai-svp-toggle svg {
+#kai-fg-toggle svg {
     flex: none;
     width: 1.8rem;
     height: 1.8rem;
     fill: currentColor;
 }
 
-#kai-svp-toggle .kai-svp-label {
+#kai-fg-toggle .kai-fg-label {
     font-family: 'Nata Sans', sans-serif;
     font-size: 1.4rem;
     font-weight: 700;
     letter-spacing: 0.05em;
     line-height: 1;
     white-space: nowrap;
+    /* "FG 1x" .. "FG 3x" keep one width so the bar doesn't shift on every press */
+    font-variant-numeric: tabular-nums;
 }

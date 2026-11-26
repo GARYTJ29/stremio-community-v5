@@ -8,7 +8,7 @@
  *   v2.3 - Added Ultrawide Zoom toggle
  *   v2.2 - Fixed Memory Leak & Optimized Observer (Debounce)
  *   v2.1 - Integrated Smart Track Selector configuration (injected directly into Player settings)
- *   v2.0 - Added Anime Enhancements section (Anime4K presets, SVP toggle)
+ *   v2.0 - Added Anime Enhancements section (Anime4K presets, SVP toggle; SVP since replaced by the FG button)
  *   v1.0 - Initial: HDR Passthrough toggle
  */
 
@@ -25,7 +25,6 @@
   const STORAGE_KEYS = {
     hdrPassthrough: "kai-hdr-passthrough",
     anime4kPreset: "kai-anime4k-preset",
-    svpEnabled: "kai-svp-enabled",
     colorProfile: "kai-color-profile",
     iccProfile: "kai-icc-profile",
     // Smart Track Logic
@@ -47,7 +46,6 @@
     VULKAN_API: "kai-vulkan-api",
     ULTRAWIDE_ZOOM: "kai-ultrawide-zoom",
     AUDIO_PRESET: "kai-audio-preset",
-    SVP_GLOBAL: "kai-svp-global",
   };
 
   const ANIME4K_PRESETS = [
@@ -423,25 +421,6 @@
   function setAnime4kPreset(value) {
     localStorage.setItem(STORAGE_KEYS.anime4kPreset, value);
     console.log(`[MPV Settings] Anime4K Preset set to: ${value}`);
-  }
-
-  function getSvpEnabled() {
-    const stored = localStorage.getItem(STORAGE_KEYS.svpEnabled);
-    return stored === null ? true : stored === "true"; // Default true
-  }
-
-  function setSvpEnabled(value) {
-    localStorage.setItem(STORAGE_KEYS.svpEnabled, value.toString());
-    console.log(`[MPV Settings] SVP Enabled set to: ${value}`);
-  }
-
-  function getSvpGlobal() {
-    return localStorage.getItem(STORAGE_KEYS.SVP_GLOBAL) === "true"; // Default false
-  }
-
-  function setSvpGlobal(value) {
-    localStorage.setItem(STORAGE_KEYS.SVP_GLOBAL, value.toString());
-    console.log(`[MPV Settings] SVP Global set to: ${value}`);
   }
 
   function getColorProfile() {
@@ -954,27 +933,6 @@
     anime4kDropdown.appendChild(anime4kNote);
     injectionFragment.appendChild(anime4kDropdown);
 
-    // 4. SVP toggle
-    const svpToggle = createToggleOption(
-      "SVP Frame Interpolation",
-      "Generate in‑between frames for smoother motion.",
-      getSvpEnabled(),
-      setSvpEnabled,
-    );
-    // SVP Warning Note
-    const svpNote = createNote(
-      "warning",
-      "<strong>Warning:</strong> High CPU and GPU load. May cause stutter on weaker systems when combined with stronger shaders.",
-    );
-    svpToggle.appendChild(svpNote);
-    // This toggle is only the starting point for each video; the player has a
-    // live switch (webmods/UI/svp-toggle.js) that does not write back here.
-    const svpLiveNote = createNote(
-      "info",
-      "<strong>Tip:</strong> This is the default for new playback. Use the <strong>SVP</strong> button in the player control bar, or <strong>Ctrl+S</strong>, to switch it on and off during a video.",
-    );
-    svpToggle.appendChild(svpLiveNote);
-
     // ─────────────────────────────────────────────────────────────────────────
     // WRAP & ORGANIZE SECTIONS
     // ─────────────────────────────────────────────────────────────────────────
@@ -1005,7 +963,6 @@
     const animeSection = wrapInSection(
       animeHeader,
       anime4kDropdown, // anime4kNote is already inside
-      svpToggle, // svpNote is already inside
     );
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1183,21 +1140,6 @@
         },
       ),
     );
-    const svpGlobalToggle = createToggleOption(
-      "Use SVP for all content",
-      "Applies motion interpolation to movies and TV series, not just anime.",
-      getSvpGlobal(),
-      (val) => {
-        setSvpGlobal(val);
-        sendConfigUpdate();
-      },
-    );
-    const svpGlobalNote = createNote(
-      "warning",
-      "<strong>Warning:</strong> High CPU/GPU load on high bitrate and 4K live-action content. Requires high-end hardware.",
-    );
-    svpGlobalToggle.appendChild(svpGlobalNote);
-    skipFrag.appendChild(svpGlobalToggle);
     skipFrag.appendChild(
       createToggleOption(
         "Use Vulkan Rendering",
@@ -1438,8 +1380,6 @@
 
   window.MpvSettings.getHdrPassthrough = getHdrPassthrough;
   window.MpvSettings.getAnime4kPreset = getAnime4kPreset;
-  window.MpvSettings.getSvpEnabled = getSvpEnabled;
-  window.MpvSettings.getSvpGlobal = getSvpGlobal;
   window.MpvSettings.getColorProfile = getColorProfile;
   window.MpvSettings.getIccProfile = getIccProfile;
 

@@ -34,6 +34,8 @@ const WEBVIEW2_DATA_DIR = path.join(DIST_DIR, `${PROJECT_NAME}.exe.WebView2`);
 const WEBVIEW2_BACKUP_DIR = path.join(SOURCE_DIR, 'dist', `.webview2-backup-${ARCH}`);
 
 // Paths to Additional Dependencies
+// x64 libmpv (GARYTJ29/libmpv submodule) includes the vf_dlssfg frame
+// generation filter; see deps/libmpv/x86_64/DLSS-FG-BUILD.md.
 const MPV_DLL = ARCH === 'x86'
     ? path.join(SOURCE_DIR, 'deps', 'libmpv', 'i686', 'libmpv-2.dll')
     : path.join(SOURCE_DIR, 'deps', 'libmpv', 'x86_64', 'libmpv-2.dll');
@@ -49,25 +51,14 @@ const THUMBFAST_ARCHIVE = path.join(SOURCE_DIR, 'utils', 'mpv', 'thumbfast', 'th
 const THUMBFAST_PATCH_FOLDER = path.join(SOURCE_DIR, 'utils', 'mpv', 'thumbfast', 'patch');
 const DEFAULT_SETTINGS_FOLDER = path.join(SOURCE_DIR, 'utils', 'stremio');
 
-// Optional: VapourSynth core + SVP's svpflow plugin, needed for SVP frame interpolation.
-// Not vendored in-repo -- copy into deps/vapoursynth/ from a local install (see docs/BUILD.md).
-// 64-bit only; skipped entirely for --x86 builds.
-const VAPOURSYNTH_DEPS_DIR = path.join(SOURCE_DIR, 'deps', 'vapoursynth');
-const VAPOURSYNTH_REQUIRED_FILES = [
-    'VSScript.dll',
-    'vapoursynth.dll',
-    'portable.vs',
-    // Embedded CPython that VSScript.dll needs to run .vpy scripts (see docs/BUILD.md)
-    'python3.dll',
-    'python312.dll',
-    'python312.zip',
-    'python312._pth',
-    'vapoursynth.pyd',
-    '_ctypes.pyd',
-    'libffi-8.dll',
-    path.join('vs-plugins', 'svpflow1_vs.dll'),
-    path.join('vs-plugins', 'svpflow2_vs.dll')
-];
+// DLSS frame generation bridge, built by CMake next to stremio.exe (x64 only,
+// and only when the DLSS SDK was fetched). NVIDIA's nvngx_dlssg.dll is NOT
+// bundled: users supply it (see docs/BUILD.md).
+const FG_BRIDGE_DLL = 'stremio_fg.dll';
+// NVIDIA's DLSS-G runtime. Not redistributable, but utils/fg/fetch-dlss-sdk.sh
+// already puts it in the git-ignored deps/dlss-sdk, so every deploy copies it from there.
+const FG_RUNTIME_DLL = 'nvngx_dlssg.dll';
+const FG_RUNTIME_SOURCE = path.join(SOURCE_DIR, 'deps', 'dlss-sdk', 'lib', 'Windows_x86_64', 'rel', FG_RUNTIME_DLL);
 
 // Default Paths
 const DEFAULT_NSIS = 'C:\\Program Files (x86)\\NSIS\\makensis.exe';
@@ -141,8 +132,8 @@ const VCPKG_CMAKE = path.join(VCPKG_ROOT, 'scripts', 'buildsystems', 'vcpkg.cmak
         copyFile(MPV_DLL, path.join(DIST_DIR, path.basename(MPV_DLL)));
         copyFile(SERVER_JS, path.join(DIST_DIR, path.basename(SERVER_JS)));
 
-        // 7) Bundle VapourSynth/SVP runtime (optional, x64 only)
-        bundleVapourSynth();
+        // 7) Frame generation bridge (optional, x64 only)
+        bundleFrameGeneration(buildConfig);
         // 8) Flatten stremio-runtime, ffmpeg
         console.log('Flattening DS folder, stremio-runtime, ffmpeg...');
         copyFile(STREMIO_RUNTIME_EXE, path.join(DIST_DIR, 'stremio-runtime.exe'));
@@ -217,30 +208,29 @@ function copyFile(src, dest) {
 }
 
 /**
- * Copies the VapourSynth/SVP runtime (deps/vapoursynth/) next to stremio.exe, where both
- * profile-manager.lua's availability probe and mpv's delay-load resolve it. No-op if any
- * required file is missing; the build then ships without SVP interpolation.
+ * Copies stremio_fg.dll next to stremio.exe, where libmpv's vf_dlssfg loads it,
+ * plus NVIDIA's nvngx_dlssg.dll from deps/dlss-sdk when it exists.
+ * No-op when CMake skipped it (no DLSS SDK); the build then has no FG button.
  */
-function bundleVapourSynth() {
+function bundleFrameGeneration(buildConfig) {
     if (ARCH !== 'x64') {
-        console.log('Skipping VapourSynth/SVP bundling: deps/vapoursynth/ is x64-only.');
+        console.log('Skipping frame generation bridge: x64 only.');
         return;
     }
-    const missing = VAPOURSYNTH_REQUIRED_FILES.filter(
-        f => !fs.existsSync(path.join(VAPOURSYNTH_DEPS_DIR, f))
-    );
-    if (missing.length > 0) {
-        console.log('Skipping VapourSynth/SVP bundling: deps/vapoursynth/ not set up ' +
-            `(missing ${missing.join(', ')}). SVP frame interpolation will be unavailable ` +
-            'in this build -- see docs/BUILD.md if you want it included.');
+    const built = path.join(BUILD_DIR, buildConfig, FG_BRIDGE_DLL);
+    if (!fs.existsSync(built)) {
+        console.log(`Skipping frame generation bridge: ${built} not built ` +
+            '(run utils/fg/fetch-dlss-sdk.sh, then rebuild -- see docs/BUILD.md).');
         return;
     }
-    console.log('Bundling VapourSynth/SVP runtime from deps/vapoursynth/...');
-    for (const relFile of VAPOURSYNTH_REQUIRED_FILES) {
-        const dest = path.join(DIST_DIR, relFile);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        copyFile(path.join(VAPOURSYNTH_DEPS_DIR, relFile), dest);
+    copyFile(built, path.join(DIST_DIR, FG_BRIDGE_DLL));
+
+    if (!fs.existsSync(FG_RUNTIME_SOURCE)) {
+        console.log(`Skipping DLSS-G runtime: ${FG_RUNTIME_SOURCE} not found ` +
+            '(run utils/fg/fetch-dlss-sdk.sh to enable the FG button -- see docs/BUILD.md).');
+        return;
     }
+    copyFile(FG_RUNTIME_SOURCE, path.join(DIST_DIR, FG_RUNTIME_DLL));
 }
 
 function find7zExecutable() {

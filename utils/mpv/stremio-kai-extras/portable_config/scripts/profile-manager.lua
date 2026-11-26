@@ -1,10 +1,14 @@
 --[[
   @name Profile Manager
   @description Hybrid profile system: static base profiles + dynamic layers
-  @version 7.3
+  @version 8.0
   @author allecsc
-  
+
   @changelog
+    v8.0 - SVP/VapourSynth removed. Frame generation is now DLSS-G through the
+           native @FG:dlssfg filter (stremio_fg.dll + user-supplied
+           nvngx_dlssg.dll), 1x-3x, driven by the FG button. DEBUG_LOG moved
+           to script-opts/debug.conf.
     v7.3 - Audio rework: removed dynamic range compression (loudnorm/acompressor),
            removed the Anime/Cinema content split, added "Night Mode" and "Voice
            Clarity" presets. Default is bit-perfect passthrough.
@@ -137,10 +141,16 @@ local VF_FILTERS = {
     -- Base filters (always applied for anime)
     hqdn3d = '@HQDN3D_HIGH:lavfi=[hqdn3d=luma_spatial=5:chroma_spatial=5:luma_tmp=6:chroma_tmp=6]',
     bwdif = '@BWDIF:lavfi=[bwdif=mode=1:parity=auto:deint=all]',
-    -- SVP interpolation (anime vs cinema)
-    svp_anime = '@SVP:vapoursynth="~~/svp_anime.vpy":buffered-frames=8:concurrent-frames=16',
-    svp_cinema = '@SVP:vapoursynth="~~/svp_cinema.vpy":buffered-frames=8:concurrent-frames=16'
 }
+
+-- DLSS frame generation (vf_dlssfg in our libmpv build). Goes at the FRONT of
+-- the chain: it needs d3d11va frames, and the lavfi filters above download
+-- frames to system memory.
+local FG_LABEL = "FG"
+local FG_MAX = 3
+local function fg_filter(multiplier)
+    return "@" .. FG_LABEL .. ":dlssfg=multiplier=" .. multiplier
+end
 
 -- Audio Presets (Audiophile / Non-Destructive)
 local AUDIO_FILTERS = {
@@ -165,14 +175,14 @@ local function log(str)
 end
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- DEBUG SWITCHES (script-opts/svp.conf)
+-- DEBUG SWITCHES (script-opts/debug.conf)
 -- ═══════════════════════════════════════════════════════════════════════════
 
 -- Hand-parsed rather than via mp.options.read_options: that helper doesn't trim
 -- whitespace around "=", so "DEBUG_LOG = false" would read as key "DEBUG_LOG "
 -- (trailing space) and get silently ignored.
-local function read_svp_conf(key)
-    local path = mp.command_native({"expand-path", "~~/script-opts/svp.conf"})
+local function read_debug_conf(key)
+    local path = mp.command_native({"expand-path", "~~/script-opts/debug.conf"})
     local f = io.open(path, "r")
     if not f then return nil end
     local value
@@ -184,7 +194,7 @@ local function read_svp_conf(key)
     return value
 end
 
-local debug_log_enabled = (read_svp_conf("DEBUG_LOG") or ""):lower() == "true"
+local debug_log_enabled = (read_debug_conf("DEBUG_LOG") or ""):lower() == "true"
 
 if debug_log_enabled then
     -- stremio.exe has no console, so mp.msg output goes nowhere unless log-file
@@ -194,14 +204,14 @@ if debug_log_enabled then
     log("DEBUG_LOG enabled -- writing mpv log to " .. tostring(path))
 end
 
--- Where to send someone when SVP misbehaves. With DEBUG_LOG off there is no log
--- to read, so ask for it to be switched on rather than naming a file that was
--- never written.
+-- Where to send someone when frame generation misbehaves. With DEBUG_LOG off
+-- there is no log to read, so ask for it to be switched on rather than naming a
+-- file that was never written.
 local function debug_hint()
     if debug_log_enabled then
         return "see mpv-debug.log"
     end
-    return "set DEBUG_LOG=true in script-opts/svp.conf"
+    return "set DEBUG_LOG=true in script-opts/debug.conf"
 end
 
 -- Latch State
@@ -216,129 +226,94 @@ local utils = require("mp.utils")
 local stremio_metadata = nil
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SVP / VAPOURSYNTH AVAILABILITY
+-- FRAME GENERATION AVAILABILITY
 -- ═══════════════════════════════════════════════════════════════════════════
-
--- mpv delay-loads VSScript.dll the moment a `vapoursynth` filter is appended.
--- When that DLL can't be resolved the delay-load helper raises 0xC06D007E,
--- which kills the whole Stremio process -- not just playback. So confirm the
--- library is actually there before ever asking mpv for an SVP filter.
-local vapoursynth_checked = false
-local vapoursynth_ok = false
 
 local function file_exists(path)
     local info = utils.file_info(path)
     return info ~= nil and not info.is_dir
 end
 
-local function vapoursynth_available()
-    if vapoursynth_checked then return vapoursynth_ok end
-    vapoursynth_checked = true
+-- portable_config sits next to stremio.exe, and so do both DLLs: our bridge
+-- (stremio_fg.dll, shipped) and NVIDIA's runtime (nvngx_dlssg.dll, which the
+-- user brings). Without either the filter would only pass video through, so
+-- the button is hidden instead of offering a switch that does nothing.
+local fg_checked = false
+local fg_ok = false
 
-    -- Same search order Windows uses for the delay-load: the exe's own folder
-    -- (portable_config sits next to stremio.exe), then everything on PATH.
-    local dirs = {}
-    local config_dir = mp.command_native({"expand-path", "~~/"})
-    if config_dir and config_dir ~= "" then
-        config_dir = config_dir:gsub("[/\\]+$", "")  -- expand-path may hand back a trailing slash
-        local exe_dir = config_dir:match("^(.*)[/\\][^/\\]+$")
-        if exe_dir then table.insert(dirs, exe_dir) end
+local function fg_available()
+    if fg_checked then return fg_ok end
+    fg_checked = true
+    local config_dir = mp.command_native({"expand-path", "~~/"}) or ""
+    config_dir = config_dir:gsub("[/\\]+$", "")  -- expand-path may hand back a trailing slash
+    local exe_dir = config_dir:match("^(.*)[/\\][^/\\]+$")
+    if not exe_dir then
+        log("[FG] cannot locate the stremio.exe folder -- frame generation disabled")
+        return false
     end
-    for entry in (os.getenv("PATH") or ""):gmatch("[^;]+") do
-        entry = entry:match("^%s*(.-)%s*$"):gsub("[/\\]+$", "")
-        if entry ~= "" then table.insert(dirs, entry) end
+    local bridge = file_exists(exe_dir .. "\\stremio_fg.dll")
+    local runtime = file_exists(exe_dir .. "\\nvngx_dlssg.dll")
+    fg_ok = bridge and runtime
+    if fg_ok then
+        log("[FG] available: stremio_fg.dll + nvngx_dlssg.dll in " .. exe_dir)
+    elseif bridge then
+        log("[FG] nvngx_dlssg.dll not found next to stremio.exe -- frame generation " ..
+            "disabled. Copy NVIDIA's nvngx_dlssg.dll there to enable it.")
+    else
+        log("[FG] stremio_fg.dll not found -- this build has no frame generation")
     end
-
-    for _, dir in ipairs(dirs) do
-        for _, dll in ipairs({ "VSScript.dll", "vsscript.dll", "vapoursynth.dll" }) do
-            if file_exists(dir .. "\\" .. dll) then
-                vapoursynth_ok = true
-                log("VapourSynth found: " .. dir .. "\\" .. dll)
-                return true
-            end
-        end
-    end
-
-    log("VapourSynth not found (VSScript.dll unresolvable) -- SVP disabled for this session. " ..
-        "Install VapourSynth, or place its DLLs next to stremio.exe, to enable it.")
-    return false
+    return fg_ok
 end
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- LIVE SVP STATE (drives the in-player toggle)
+-- LIVE FRAME GENERATION STATE (drives the in-player FG button)
 -- ═══════════════════════════════════════════════════════════════════════════
 
--- What the file currently playing can do with SVP. `filter` is picked per file
--- (anime vs cinema .vpy) even when SVP starts off, so the on-screen button can
--- switch it on for content the profile would not have enabled by itself.
-local svp_runtime = {
-    filter      = nil,    -- VF string the toggle appends
-    script      = nil,    -- .vpy that filter loads, for logging
-    active      = false,
-    wanted      = false,  -- what the profile or the last toggle asked for
-    available   = false,  -- VapourSynth resolvable this session
-    base_policy = false,  -- sync policy the file loaded with, restored on toggle-off
+local fg_runtime = {
+    multiplier = 1,       -- what the chain holds right now (1 = off)
+    available  = false,   -- DLLs present and nothing has failed for this file
+    ready      = false,   -- the profile for this file has been applied
+    broken     = false,   -- DLSS-G itself failed: off for the rest of the session
 }
 
--- Presence in the chain -- not the `enabled` flag -- is what "SVP is on" means
--- here: reactive_vf_bypass disables the filter for a second around every seek,
--- while only an explicit toggle-off removes it.
-local function svp_in_chain()
-    for _, f in ipairs(mp.get_property_native("vf") or {}) do
-        if f.name == "vapoursynth" or f.label == "SVP" then return true end
-    end
-    return false
-end
-
--- Mirror the state into a user-data property. The shell forwards property changes
--- to the WebView, which is how the on-screen button knows what to draw.
--- Values: "on" | "off" | "unavailable".
-local function publish_svp_state()
+-- Mirror the state into a user-data property. The shell forwards property
+-- changes to the WebView, which is how the FG button knows what to draw.
+-- Values: "1" | "2" | "3" | "unavailable".
+local function publish_fg_state()
     local value = "unavailable"
-    if svp_runtime.available and svp_runtime.filter then
-        value = svp_runtime.active and "on" or "off"
+    if fg_runtime.available and fg_runtime.ready then
+        value = tostring(fg_runtime.multiplier)
     end
-    mp.set_property_native("user-data/kai/svp", value)
+    mp.set_property_native("user-data/kai/fg", value)
 end
 
--- `vf append` succeeds as soon as the filter joins the chain, but the .vpy only
--- evaluates at the next reconfig and a script error drops it silently. Read the
--- chain back once frames are flowing to report what actually survived.
-local function verify_svp_chain(expected_script)
-    -- Report what the chain actually holds before the diagnostics below run.
-    local present = svp_in_chain()
-    svp_runtime.active = present
-    publish_svp_state()
-
-    -- A deferred check can land after SVP was switched off from the button, and
-    -- an empty chain is then exactly what was asked for -- not a failure.
-    if not present and not svp_runtime.wanted then
-        log("[SVP] verify skipped -- SVP switched off before the check ran")
-        return
+-- vf_dlssfg never fails the chain: when DLSS-G can't run (old GPU, missing
+-- runtime, no HAGS, software frames) it logs why and passes video through.
+-- Watch for that line so the button stops claiming FG is on.
+mp.enable_messages("warn")
+mp.register_event("log-message", function(e)
+    if e.level ~= "warn" and e.level ~= "error" then return end
+    local reason = e.text and e.text:match("frame generation off: ([^\n]+)")
+    if not reason then return end
+    log("[FG] filter reports: " .. reason)
+    -- GPU/driver/runtime problems won't fix themselves on the next file;
+    -- per-file ones (software decoding, HLG) will.
+    if reason:find("DLSS%-G") or reason:find("bridge") then
+        fg_runtime.broken = true
     end
-    for _, f in ipairs(mp.get_property_native("vf") or {}) do
-        if f.name == "vapoursynth" then
-            local script = (f.params and f.params.file) or "?"
-            -- Presence alone isn't enough: a failed .vpy leaves the filter entry
-            -- in the list with enabled=false rather than removing it.
-            if f.enabled == false then
-                log("[SVP] FAILED -- filter present but disabled by mpv; the .vpy " ..
-                    "raised during evaluation. Search this log for " ..
-                    "'Script evaluation failed' for the Python traceback.")
-                mp.osd_message("SVP FAILED - script error (" .. debug_hint() .. ")", 5)
-                return
+    if fg_runtime.multiplier > 1 then
+        for _, f in ipairs(mp.get_property_native("vf") or {}) do
+            if f.label == FG_LABEL then
+                mp.commandv("vf", "remove", "@" .. FG_LABEL)
+                break
             end
-            log("[SVP] ACTIVE -- vapoursynth filter live, script=" .. script)
-            mp.osd_message("SVP ACTIVE: " .. (script:match("[^/\\]+$") or script), 4)
-            return
         end
+        fg_runtime.multiplier = 1
+        mp.osd_message("Frame generation unavailable: " .. reason .. " (" .. debug_hint() .. ")", 5)
     end
-    log("[SVP] INACTIVE -- expected " .. tostring(expected_script) ..
-        ", but no vapoursynth filter is in the chain. The script failed to " ..
-        "evaluate; search this log for 'vapoursynth' or 'vf' for the reason.")
-    mp.osd_message("SVP NOT ACTIVE - filter dropped (" .. debug_hint() .. ")", 5)
-end
-
+    fg_runtime.available = false
+    publish_fg_state()
+end)
 
 -- Forward declaration
 local try_execute_profile
@@ -352,7 +327,7 @@ mp.register_script_message("anime-metadata", function(json_str)
             ", type=" .. tostring(stremio_metadata.content_type) ..
             ", hdr=" .. tostring(stremio_metadata.hdr_passthrough) ..
             ", shaders=" .. tostring(stremio_metadata.shader_preset) ..
-            ", svp=" .. tostring(stremio_metadata.svp_enabled) ..
+            ", fg=" .. tostring(stremio_metadata.fg_multiplier) ..
             ", osd=" .. tostring(stremio_metadata.osd_profile_messages) ..
             ", uw=" .. tostring(stremio_metadata.ultrawide_zoom))
             
@@ -422,7 +397,7 @@ end
 -- Filters declared in mpv.conf, snapshotted before any file loads. Every filter
 -- this script and its siblings add carries a label, so the unlabelled ones are
 -- the user's. They get re-appended after the per-file reset below, at the tail of
--- the chain so SVP still sees plain SDR frames.
+-- the chain, after frame generation, so it still sees plain decoder frames.
 local conf_vf = {}
 for _, f in ipairs(mp.get_property_native("vf") or {}) do
     if not f.label then conf_vf[#conf_vf + 1] = f end
@@ -470,86 +445,63 @@ local function apply_sdr_baseline()
     mp.set_property("tone-mapping", "auto")           -- Reset tone mapping
 end
 
--- Apply SVP sync engine policies (forces hwdec=d3d11va-copy and real-time frame sync settings when active)
-local function apply_svp_sync_policy(active)
-    if active then
-        mp.set_property("hwdec", "d3d11va-copy")
-        mp.set_property("hr-seek-framedrop", "no")
-        mp.set_property("video-latency-hacks", "yes")
-        mp.set_property("mc", "0")
-        mp.set_property("autosync", "30")
-        mp.set_property("vd-queue-enable", "yes")
-        mp.set_property("vd-queue-max-bytes", "1024MiB")
-        mp.set_property("vd-queue-max-samples", "120")
-        mp.set_property("vd-queue-max-secs", "60")
-        log("SVP Engine Active: applied real-time sync & enlarged queue buffer (1024MiB / 120 samples)")
-    else
-        mp.set_property("hwdec", "d3d11va")
-        mp.set_property("hr-seek-framedrop", "yes")
-        mp.set_property("video-latency-hacks", "no")
-        mp.set_property("mc", "-1")
-        mp.set_property("autosync", "0")
-        mp.set_property("vd-queue-enable", "no")
-        log("SVP Engine Inactive: restored default mpv playback baseline")
+-- ═══════════════════════════════════════════════════════════════════════════
+-- LIVE FRAME GENERATION (FG button: 1x -> 2x -> 3x -> 1x)
+-- ═══════════════════════════════════════════════════════════════════════════
+
+local function fg_in_chain()
+    for _, f in ipairs(mp.get_property_native("vf") or {}) do
+        if f.label == FG_LABEL then return true end
     end
+    return false
 end
 
--- ═══════════════════════════════════════════════════════════════════════════
--- LIVE SVP TOGGLE
--- ═══════════════════════════════════════════════════════════════════════════
+local function remove_fg()
+    if fg_in_chain() then mp.commandv("vf", "remove", "@" .. FG_LABEL) end
+end
 
--- Flip SVP for the file currently playing. Deliberately does not touch the
--- Stremio-side setting: this is a per-playback switch, and the next file starts
--- from whatever Settings says all over again.
-local function set_svp_active(want_on)
-    if not svp_runtime.available or not svp_runtime.filter then
-        mp.osd_message("SVP unavailable (VapourSynth not installed)", 3)
-        publish_svp_state()
+-- Put the chain in the state for `multiplier` (1 = off). The filter is
+-- rebuilt rather than reconfigured: mpv reinitializes it either way, and a
+-- clean create also resets DLSS-G's frame history.
+local function set_fg(multiplier, show_osd)
+    multiplier = math.max(1, math.min(FG_MAX, math.floor(tonumber(multiplier) or 1)))
+
+    if multiplier > 1 and not fg_runtime.available then
+        if show_osd then
+            mp.osd_message("Frame generation unavailable (needs nvngx_dlssg.dll next to stremio.exe, " ..
+                "RTX 40 series or newer)", 4)
+        end
+        publish_fg_state()
         return
     end
 
-    if want_on then
-        if not svp_in_chain() then
-            mp.commandv("vf", "append", svp_runtime.filter)
-        end
-        apply_svp_sync_policy(true)
-        svp_runtime.wanted = true
-        svp_runtime.active = true
-        publish_svp_state()
-        mp.osd_message("SVP: On", 2)
-        log("[SVP] toggled ON (" .. tostring(svp_runtime.script) .. ")")
-        -- The .vpy only evaluates at the next reconfig, so the verdict -- and any
-        -- correction to the state published above -- has to wait for it.
-        mp.add_timeout(4.0, function()
-            verify_svp_chain(svp_runtime.script)
-        end)
-    else
-        mp.commandv("vf", "remove", "@SVP")
-        -- Back to the policy the file loaded with rather than a blanket "off":
-        -- anime keeps the real-time sync settings whether or not SVP is running.
-        apply_svp_sync_policy(svp_runtime.base_policy)
-        svp_runtime.wanted = false
-        svp_runtime.active = false
-        publish_svp_state()
-        mp.osd_message("SVP: Off", 2)
-        log("[SVP] toggled OFF")
+    remove_fg()
+    if multiplier > 1 then
+        mp.commandv("vf", "pre", fg_filter(multiplier))
+    end
+    fg_runtime.multiplier = multiplier
+    publish_fg_state()
+    log("[FG] " .. (multiplier > 1 and (multiplier .. "x") or "off"))
+    if show_osd then
+        mp.osd_message(multiplier > 1 and ("Frame generation: " .. multiplier .. "x") or "Frame generation: Off", 2)
     end
 end
 
--- Sent by the on-screen button in webmods/UI/svp-toggle.js. `set-svp` exists so a
--- caller that already knows the state it wants cannot drift out of sync with a
--- blind flip.
-mp.register_script_message("toggle-svp", function()
-    set_svp_active(not svp_runtime.active)
-end)
-mp.register_script_message("set-svp", function(value)
-    set_svp_active(value == "on" or value == "yes" or value == "true")
+local function cycle_fg()
+    if not fg_runtime.ready then return end
+    set_fg(fg_runtime.multiplier >= FG_MAX and 1 or fg_runtime.multiplier + 1, true)
+end
+
+-- Sent by the FG button (webmods/UI/fg-toggle.js). `set-fg <n>` exists so a
+-- caller that knows the state it wants cannot drift out of sync with a blind
+-- cycle.
+mp.register_script_message("cycle-fg", cycle_fg)
+mp.register_script_message("set-fg", function(value)
+    if fg_runtime.ready then set_fg(value, true) end
 end)
 
--- Bindable from input.conf as: script-binding profile_manager/toggle-svp
-mp.add_key_binding(nil, "toggle-svp", function()
-    set_svp_active(not svp_runtime.active)
-end)
+-- Bindable from input.conf as: script-binding profile_manager/cycle-fg
+mp.add_key_binding(nil, "cycle-fg", cycle_fg)
 
 -- Apply HDR passthrough settings (for HDR displays)
 local function apply_hdr_passthrough(target_peak)
@@ -610,18 +562,13 @@ local function apply_anime_shaders(preset, is_legacy, is_hdr)
     mp.set_property("glsl-shaders", shader_chain)
 end
 
--- Apply anime VF chain (composable: base filter + optional SVP)
-local function apply_anime_vf(is_legacy, svp_enabled)
+-- Apply anime VF chain
+local function apply_anime_vf(is_legacy)
     local base_filter = is_legacy and VF_FILTERS.bwdif or VF_FILTERS.hqdn3d
-    
+
     local base_name = is_legacy and "BWDIF" or "hqdn3d"
     log("Appending VF Base: " .. base_name)
     mp.commandv("vf", "append", base_filter)
-    
-    if svp_enabled then
-        log("Appending VF: SVP (Anime)")
-        mp.commandv("vf", "append", VF_FILTERS.svp_anime)
-    end
 end
 
 -- Extract filename from path/URL
@@ -851,29 +798,19 @@ function try_execute_profile()
     local shader_preset = meta.shader_preset or "optimized"
     local color_profile = meta.color_profile or "kai"
     local icc_profile_enabled = meta.icc_profile
-    local svp_enabled = meta.svp_enabled
-    if svp_enabled == nil then svp_enabled = true end
-    local svp_global = meta.svp_global or false
     local target_peak = meta.target_peak or "auto"
     local vulkan_mode = meta.vulkan_mode or false
 
     local is_legacy_anime = is_anime and is_interlaced and height <= 576
-    local should_run_global_svp = not is_anime and svp_enabled and svp_global
 
-    -- Single choke point for every SVP path below (anime VF, global cinema VF,
-    -- sync policy, OSD tag). Without VapourSynth the filter append is fatal to
-    -- the whole app, so drop SVP entirely rather than half-enabling it.
-    if (svp_enabled or should_run_global_svp) and not vapoursynth_available() then
-        svp_enabled = false
-        should_run_global_svp = false
-    end
-
-    -- Logged rather than shown as an OSD: mpv keeps only one OSD message, and this
-    -- runs well before the profile osd_message below would replace it.
-    log("[SVP] gate: is_anime=" .. tostring(is_anime) ..
-        " svp_enabled=" .. tostring(svp_enabled) ..
-        " svp_global=" .. tostring(should_run_global_svp) ..
-        " vs_ok=" .. tostring(vapoursynth_available()))
+    -- The FG button's last choice, remembered by the web side and sent with the
+    -- metadata, so the next episode starts the way the previous one was set.
+    -- DLSS-G needs d3d11va frames, which the Vulkan path never produces.
+    local fg_wanted = math.max(1, math.min(FG_MAX, math.floor(tonumber(meta.fg_multiplier) or 1)))
+    local fg_ok = fg_available() and not vulkan_mode and not fg_runtime.broken
+    if not fg_ok then fg_wanted = 1 end
+    log("[FG] gate: wanted=" .. tostring(meta.fg_multiplier) .. " available=" .. tostring(fg_ok) ..
+        " vulkan=" .. tostring(vulkan_mode))
 
     if vulkan_mode then
         log("Vulkan mode enabled")
@@ -896,17 +833,17 @@ function try_execute_profile()
     if is_hdr then
         table.insert(osd_parts, hdr_passthrough and "HDR" or "HDR→SDR")
     end
-    if should_run_global_svp then
-        table.insert(osd_parts, "SVP")
+    if fg_wanted > 1 then
+        table.insert(osd_parts, "FG " .. fg_wanted .. "x")
     end
-    
+
     -- APPLY
     log("--- FINAL DECISION ---")
     log("Reason: " .. detection_reason)
     log("HDR Status: " .. tostring(is_hdr) .. ", Passthrough: " .. tostring(hdr_passthrough))
     log("Resolution: " .. tostring(height) .. "p")
     log("Legacy Anime: " .. tostring(is_legacy_anime))
-    log("Global SVP Active: " .. tostring(should_run_global_svp))
+    log("Frame Generation: " .. (fg_wanted > 1 and (fg_wanted .. "x") or "off"))
 
     apply_sdr_baseline()
     
@@ -938,29 +875,20 @@ function try_execute_profile()
         if shader_preset ~= "none" then
             apply_anime_shaders(shader_preset, is_legacy_anime, is_hdr and hdr_passthrough)
         end
-        apply_anime_vf(is_legacy_anime, svp_enabled)
-    elseif should_run_global_svp then
-        log("Appending VF: Global SVP (Cinema)")
-        mp.commandv("vf", "append", VF_FILTERS.svp_cinema)
+        apply_anime_vf(is_legacy_anime)
     end
 
     append_conf_vf()
 
     audio_state.mode = meta.audio_preset or "off"
     apply_audio_current()
-    
-    -- HWDEC & SVP Sync Engine Policy Application
-    apply_svp_sync_policy(is_anime or should_run_global_svp)
 
-    -- Hand the live toggle what it needs to flip SVP either way for this file.
-    svp_runtime.available   = vapoursynth_available()
-    svp_runtime.script      = is_anime and "svp_anime.vpy" or "svp_cinema.vpy"
-    svp_runtime.filter      = is_anime and VF_FILTERS.svp_anime or VF_FILTERS.svp_cinema
-    svp_runtime.active      = (is_anime and svp_enabled) or should_run_global_svp
-    svp_runtime.wanted      = svp_runtime.active
-    svp_runtime.base_policy = (is_anime or should_run_global_svp)
-    publish_svp_state()
-    
+    -- Frame generation last, prepended so it sits ahead of every other filter.
+    fg_runtime.available = fg_ok
+    fg_runtime.ready = true
+    fg_runtime.multiplier = 1
+    set_fg(fg_wanted, false)
+
     -- OSD
     local show_osd = meta.osd_profile_messages
     if show_osd == nil then show_osd = true end
@@ -971,14 +899,6 @@ function try_execute_profile()
         mp.osd_message(osd_msg, 3)
     else
         mp.set_property("osd-playing-msg", "")
-    end
-
-    -- Deferred: gives the chain a reconfig to actually evaluate the .vpy, and
-    -- lands the verdict after the 3s profile OSD above instead of replacing it.
-    if (is_anime and svp_enabled) or should_run_global_svp then
-        mp.add_timeout(4.0, function()
-            verify_svp_chain(is_anime and "svp_anime.vpy" or "svp_cinema.vpy")
-        end)
     end
 
     log("Profile applied successfully.")
@@ -1013,11 +933,9 @@ mp.register_event('start-file', function()
     state.params_cache = nil
 
     -- Nothing to toggle until the profile lands for the new file.
-    svp_runtime.active    = false
-    svp_runtime.wanted    = false
-    svp_runtime.filter    = nil
-    svp_runtime.available = false
-    publish_svp_state()
+    fg_runtime.ready = false
+    fg_runtime.multiplier = 1
+    publish_fg_state()
     
     -- Clear stale OSD from previous session
     mp.set_property("osd-playing-msg", "")

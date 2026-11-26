@@ -1,54 +1,49 @@
 /**
- * @name SVP Live Toggle
- * @description Adds an SVP button to the player control bar (and a Ctrl+S shortcut)
- *              that turns frame interpolation on and off during playback
+ * @name Frame Generation Toggle
+ * @description Adds an "FG 1x/2x/3x" button to the player control bar (and a
+ *              Ctrl+S shortcut) that cycles DLSS frame generation during playback
  * @version 1.0.0
  * @author stremio-community-v5
  *
- * Without this, SVP is a load-time decision: mpv-bridge.js reads the Settings
- * toggles and profile-manager.lua appends the @SVP filter once, when the file
- * loads. This drives profile-manager's "toggle-svp" script-message instead, so
- * the filter can be added and removed mid-file.
+ * Each press sends profile-manager's "cycle-fg" script-message
+ * (1x -> 2x -> 3x -> 1x). The button never guesses its own state:
+ * profile-manager publishes it to the "user-data/kai/fg" property ("1" | "2" |
+ * "3" | "unavailable"), the shell forwards property changes to the WebView,
+ * and this reads them back. So the label also stays right when the filter
+ * gives up (unsupported GPU, software decoding) and FG drops back to 1x.
  *
- * The button never guesses its own state. profile-manager publishes the truth to
- * the "user-data/kai/svp" property; the shell forwards property changes to the
- * WebView, and this reads them back. So the button also stays right when SVP is
- * flipped from a key binding, or when a .vpy fails to load and SVP silently
- * drops out of the chain.
+ * The last choice is remembered in localStorage ("kai-fg-multiplier");
+ * mpv-bridge.js sends it with the playback metadata so the next file starts
+ * the same way.
  *
- * Scope: per playback. Toggling here deliberately does not rewrite the
- * kai-svp-enabled setting, so the next file starts from Settings again.
+ * Hidden entirely unless stremio_fg.dll and NVIDIA's nvngx_dlssg.dll sit next
+ * to stremio.exe (profile-manager checks, and publishes "unavailable").
  */
 
 (function () {
   "use strict";
 
   if (window.top !== window) return;
-  if (window.KaiSvpToggle && window.KaiSvpToggle.initialized) return;
-  window.KaiSvpToggle = { initialized: true };
+  if (window.KaiFgToggle && window.KaiFgToggle.initialized) return;
+  window.KaiFgToggle = { initialized: true };
 
   const PLAYER_ROUTE = "#/player";
-  const SVP_PROP = "user-data/kai/svp";
-  const VF_PROP = "vf";
-  const BUTTON_ID = "kai-svp-toggle";
+  const FG_PROP = "user-data/kai/fg";
+  const STORAGE_KEY = "kai-fg-multiplier";
+  const BUTTON_ID = "kai-fg-toggle";
   const OBSERVE_DEBOUNCE_MS = 250;
-  const FALLBACK_MS = 6000;
 
   const CONTROL_BAR = '[class*="control-bar-container"]';
   const CONTROL_BUTTONS = '[class*="control-bar-buttons-container"]';
   const MENU_LAYER = '[class*="menu-layer"],[class*="side-drawer-layer"]';
   const PLAYER_CONTAINER = '[class*="player-container"]';
 
-  // "on" | "off" | "unavailable" - unavailable covers both "no VapourSynth" and
-  // "no profile applied yet", and hides the button either way.
-  let svpState = "unavailable";
+  // "1" | "2" | "3" | "unavailable"
+  let fgState = "unavailable";
   let button = null;
   let observer = null;
   let observerTimer = null;
   let propObserved = false;
-  let sawSvpProp = false;
-  let vfObserved = false;
-  let fallbackTimer = null;
 
   // ── shell transport ──────────────────────────────────────────────────────
 
@@ -68,40 +63,17 @@
     }
   }
 
-  function toggleSvp() {
-    shell("mpv-command", [
-      "script-message-to",
-      "profile_manager",
-      "toggle-svp",
-    ]);
+  function cycleFg() {
+    if (fgState === "unavailable") return;
+    shell("mpv-command", ["script-message-to", "profile_manager", "cycle-fg"]);
   }
 
   // Asked for once per page load: the shell re-registers the observer with mpv on
   // every call, so repeating it would duplicate every property change.
-  function observeSvpProp() {
+  function observeFgProp() {
     if (propObserved) return;
     propObserved = true;
-    shell("mpv-observe-prop", [SVP_PROP]);
-  }
-
-  // profile-manager publishing to user-data is the path that knows whether
-  // VapourSynth is even installed. If nothing arrives - an older extras build, or
-  // an mpv that does not notify on user-data sub-paths - fall back to reading the
-  // filter chain, which at least gets on/off right.
-  function armFallback() {
-    if (fallbackTimer || sawSvpProp || vfObserved) return;
-    fallbackTimer = setTimeout(() => {
-      fallbackTimer = null;
-      if (sawSvpProp || vfObserved) return;
-      vfObserved = true;
-      shell("mpv-observe-prop", [VF_PROP]);
-    }, FALLBACK_MS);
-  }
-
-  function disarmFallback() {
-    if (!fallbackTimer) return;
-    clearTimeout(fallbackTimer);
-    fallbackTimer = null;
+    shell("mpv-observe-prop", [FG_PROP]);
   }
 
   function onShellMessage(event) {
@@ -117,43 +89,38 @@
     if (msg.args[0] !== "mpv-prop-change") return;
 
     const change = msg.args[1];
-    if (!change) return;
-
-    if (change.name === SVP_PROP) {
-      sawSvpProp = true;
-      disarmFallback();
-      setState(typeof change.data === "string" ? change.data : "unavailable");
-      return;
-    }
-
-    // Fallback only, and only until the real state shows up. Presence in the
-    // chain is the test, not the enabled flag: reactive_vf_bypass disables the
-    // filter around every seek without removing it.
-    if (change.name === VF_PROP && vfObserved && !sawSvpProp) {
-      const chain = Array.isArray(change.data) ? change.data : [];
-      const present = chain.some(
-        (f) => f && (f.name === "vapoursynth" || f.label === "SVP"),
-      );
-      setState(present ? "on" : "off");
-    }
+    if (!change || change.name !== FG_PROP) return;
+    setState(typeof change.data === "string" ? change.data : "unavailable");
   }
 
   // ── button ───────────────────────────────────────────────────────────────
 
   function setState(next) {
-    if (next !== "on" && next !== "off") next = "unavailable";
-    svpState = next;
+    if (next !== "1" && next !== "2" && next !== "3") next = "unavailable";
+    const userVisibleChange = next !== "unavailable" && fgState !== "unavailable";
+    fgState = next;
+    // Remember only changes made while FG was usable: a file that can't run FG
+    // (or the reset between files) must not wipe the user's choice.
+    if (userVisibleChange) {
+      try {
+        localStorage.setItem(STORAGE_KEY, next);
+      } catch (e) {
+        /* storage unavailable */
+      }
+    }
     applyState();
   }
 
   function applyState() {
     if (!button) return;
-    button.dataset.svp = svpState;
-    button.setAttribute("aria-pressed", svpState === "on" ? "true" : "false");
-    button.title =
-      svpState === "on"
-        ? "SVP frame interpolation: on (Ctrl+S)"
-        : "SVP frame interpolation: off (Ctrl+S)";
+    button.dataset.fg = fgState;
+    const on = fgState === "2" || fgState === "3";
+    button.setAttribute("aria-pressed", on ? "true" : "false");
+    const label = button.querySelector(".kai-fg-label");
+    if (label) label.textContent = "FG " + (fgState === "unavailable" ? "1" : fgState) + "x";
+    button.title = on
+      ? "DLSS frame generation: " + fgState + "x (Ctrl+S to cycle)"
+      : "DLSS frame generation: off (Ctrl+S to cycle)";
   }
 
   function createButton() {
@@ -162,19 +129,19 @@
     // "button-container" in the class name is deliberate: gamepad.cpp walks the
     // control bar with [class*="button-container"], so naming it this way is what
     // puts the toggle in reach of the d-pad alongside the real controls.
-    el.className = "kai-svp-toggle button-container-kai-svp";
+    el.className = "kai-fg-toggle button-container-kai-fg";
     el.tabIndex = -1;
     el.setAttribute("role", "button");
-    el.setAttribute("aria-label", "Toggle SVP frame interpolation");
+    el.setAttribute("aria-label", "Cycle DLSS frame generation");
     el.innerHTML =
       '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
       '<path d="M13.2 2 4 13.4h5.9L8.8 22 18 10.6h-5.9z"/></svg>' +
-      '<span class="kai-svp-label">SVP</span>';
+      '<span class="kai-fg-label">FG 1x</span>';
 
     el.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      toggleSvp();
+      cycleFg();
     });
     // The web UI's own Buttons blur on mousedown and the player container turns a
     // mousedown into "close every menu"; neither should happen from this one.
@@ -183,7 +150,7 @@
       if (e.key !== "Enter" && e.key !== " " && e.code !== "Space") return;
       e.preventDefault();
       e.stopPropagation();
-      toggleSvp();
+      cycleFg();
     });
 
     return el;
@@ -211,8 +178,20 @@
   // stops the event outright rather than letting Ctrl+S reach it.
   function onKeyDown(e) {
     if (!e.ctrlKey || e.altKey || e.metaKey) return;
+
+    // Ctrl+O: frame-rate overlay (scripts/fps-overlay.lua). Works whether or
+    // not FG is available, so plain playback can be checked too.
+    if ((e.code === "KeyO" || String(e.key).toLowerCase() === "o") && isPlayerRoute()) {
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      shell("mpv-command", ["script-message-to", "fps_overlay", "toggle-fps-overlay"]);
+      return;
+    }
+
     if (e.code !== "KeyS" && String(e.key).toLowerCase() !== "s") return;
-    if (!isPlayerRoute()) return;
+    if (!isPlayerRoute() || fgState === "unavailable") return;
 
     const target = e.target;
     if (target) {
@@ -229,7 +208,7 @@
     // over the video. Close it the way the UI does - Escape would also navigate
     // back a page.
     const menuWasOpen = !!document.querySelector(MENU_LAYER);
-    toggleSvp();
+    cycleFg();
     if (!menuWasOpen) setTimeout(closeStrayMenu, 0);
   }
 
@@ -280,12 +259,10 @@
 
   function checkRoute() {
     if (isPlayerRoute()) {
-      observeSvpProp();
-      armFallback();
+      observeFgProp();
       mount();
       startObserver();
     } else {
-      disarmFallback();
       stopObserver();
       unmount();
     }

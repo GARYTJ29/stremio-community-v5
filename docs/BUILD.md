@@ -234,99 +234,92 @@ The deploy script also expects, already present under `utils/windows/`:
 
 If any are missing, see [WINDOWS.md](WINDOWS.md) for where to source them.
 
-## 9. Optional: SVP frame interpolation (VapourSynth)
+## 9. Optional: DLSS frame generation (FG button)
 
-`utils/mpv/stremio-kai-extras`'s `svp_anime.vpy`/`svp_cinema.vpy` (SVP frame interpolation)
-need VapourSynth's core (`VSScript.dll`, `vapoursynth.dll`) plus SVP's `svpflow1_vs.dll`/
-`svpflow2_vs.dll` plugin, none of which are vendored in this repo (licensing + size). This
-step is entirely optional — skip it and the build still succeeds; `profile-manager.lua`
-detects the missing DLL at runtime and just disables SVP for that session instead of
-crashing, so nothing else in Kai Extras (Anime4K shaders, notify_skip, player-clock, etc.)
-is affected.
+The player's **FG 1x / 2x / 3x** button runs NVIDIA DLSS Frame Generation on the
+video. It replaced SVP/VapourSynth. Three pieces are involved:
 
-> To debug any of this, set `DEBUG_LOG = true` in
-> `portable_config/script-opts/svp.conf` and replay: `profile-manager.lua` then points
-> mpv's `log-file` at `portable_config/mpv-debug.log`. Stremio is a GUI-subsystem process
-> with no console, so with that off there is nowhere for mpv's messages to go and they are
-> discarded. Search the log for `[SVP]` — it records the gating decision and whether the
-> filter actually survived — and for `Script evaluation failed` for VapourSynth errors.
-> (`DEBUG_OVERLAY` in the same file is the separate, burned-into-the-frame status text.)
->
-> The load chain here has multiple silent-failure points, each looking identical from the
-> outside (nothing plays, no error, no overlay, no crash) until you check exactly what's
-> loaded in the process:
-> `Get-Process stremio | Select-Object -ExpandProperty Modules | Where-Object { $_.ModuleName -match 'vsscript|vapoursynth|svpflow|python' }`
-> during playback.
-> - Only `VSScript.dll` loaded → it embeds its own CPython to run a `.vpy` script, and its
->   own hard imports are satisfiable without `python312.*` present, so it loads "fine" but
->   script init fails before ever touching `vapoursynth.dll`. Need `python3.dll`,
->   `python312.dll`, `python312.zip`, `python312._pth`.
-> - `VSScript.dll` + `python3.dll`/`python312.dll` loaded but not `vapoursynth.dll` or
->   `svpflow*` → Python itself started fine, but the script's `import vapoursynth as vs`
->   has nothing to resolve to. Need `vapoursynth.pyd` (the actual Python extension module —
->   distinct from `vapoursynth.dll`, the core it wraps) sitting next to `python312.dll` so
->   it's importable.
-> - `python312.dll` loaded and mpv logs `Could not initialize VapourSynth scripting`
->   (that message means `getVSScriptAPI()` returned NULL — the interpreter started but
->   `import vapoursynth` threw, *before* your `.vpy` is ever read, so the script and its
->   `DEBUG_OVERLAY` are not the culprit). Usually a missing binary stdlib module: check
->   `_ctypes.pyd` and `libffi-8.dll` are present. mpv swallows the Python traceback, so to
->   see the real error, load `python312.dll` yourself, `Py_InitializeEx(0)`, then
->   `PyRun_SimpleString("import vapoursynth")` and read stderr.
-> - All of the above loaded but not `svpflow1_vs.dll`/`svpflow2_vs.dll` → check
->   `vs-plugins\` actually has both files and `portable.vs` exists beside `vapoursynth.dll`
->   (portable-mode autoload).
+| Piece | What it is | Where it comes from |
+|---|---|---|
+| `libmpv-2.dll` with `vf_dlssfg` | mpv built with our filter (`utils/fg/mpv-vf_dlssfg.patch`) | the `deps/libmpv` submodule ([GARYTJ29/libmpv](https://github.com/GARYTJ29/libmpv)): unpack `x86_64/libmpv-2.dll.rar` as usual |
+| `stremio_fg.dll` | the bridge: D3D11 ↔ D3D12 interop and DLSS-G calls (`src/fg/`, partly adapted from [Veyra-NRVideo](https://github.com/Likely7/Veyra-NRVideo), see `src/fg/veyra/NOTICE.md`) | built by CMake when the DLSS SDK is present |
+| `nvngx_dlssg.dll` | NVIDIA's DLSS-G runtime | **supplied by the user**, never bundled |
 
-If you want SVP included in your build:
+Every piece is optional. Without any of them the build still succeeds and the FG
+button just stays hidden. The pieces are x64 only.
 
-1. Install [VapourSynth](https://www.vapoursynth.com/) (or just `pip install vapoursynth`)
-   and [SVP4](https://www.svp-team.com/) (the full desktop app — its installer bundles
-   VapourSynth's core alongside the `svpflow` plugin).
-2. Copy these 12 files from your SVP4 install into `deps/vapoursynth/` in this repo,
-   preserving the `vs-plugins` subfolder (this layout mirrors VapourSynth's own
-   "portable" plugin-autoload convention, so nothing needs to call `LoadPlugin`
-   explicitly from the `.vpy` scripts):
+**Requirements to use it:** an NVIDIA RTX 40 series or newer GPU (2x on RTX 40;
+3x needs RTX 50), a current driver, Windows *Hardware-accelerated GPU scheduling*
+turned on, and `hwdec=d3d11va` (the default profile-manager sets).
 
-   ```
-   deps/vapoursynth/VSScript.dll              <- from SVP 4\mpv64\VSScript.dll
-   deps/vapoursynth/vapoursynth.dll            <- from SVP 4\mpv64\vapoursynth.dll
-   deps/vapoursynth/vapoursynth.pyd            <- from SVP 4\mpv64\vapoursynth.pyd
-   deps/vapoursynth/portable.vs                <- from SVP 4\mpv64\portable.vs (empty marker file)
-   deps/vapoursynth/python3.dll                <- from SVP 4\mpv64\python3.dll
-   deps/vapoursynth/python312.dll              <- from SVP 4\mpv64\python312.dll
-   deps/vapoursynth/python312.zip              <- from SVP 4\mpv64\python312.zip
-   deps/vapoursynth/python312._pth             <- from SVP 4\mpv64\python312._pth
-   deps/vapoursynth/_ctypes.pyd                <- from SVP 4\mpv64\_ctypes.pyd
-   deps/vapoursynth/libffi-8.dll               <- from SVP 4\mpv64\libffi-8.dll
-   deps/vapoursynth/vs-plugins/svpflow1_vs.dll <- from SVP 4\plugins64\svpflow1_vs.dll
-   deps/vapoursynth/vs-plugins/svpflow2_vs.dll <- from SVP 4\plugins64\svpflow2_vs.dll
-   ```
+### 9a. DLSS SDK (for stremio_fg.dll)
 
-   `_ctypes.pyd`/`libffi-8.dll` are easy to miss: `python312.zip` holds the *pure-Python*
-   stdlib only, so `ctypes` — which `vapoursynth.pyd` imports at module init — is in the
-   zip but its `_ctypes` binary half is not. Take them from the same `SVP 4\mpv64` folder
-   as `python312.dll`; a `.pyd` is tied to one exact CPython ABI, so a copy from a
-   system-wide 3.13 (e.g. `...\Python313\site-packages\`) will not load here.
+```bash
+bash utils/fg/fetch-dlss-sdk.sh        # sparse checkout of NVIDIA/DLSS v310.9.16 into deps/dlss-sdk
+```
 
-   The `python312.*` files are SVP4's own embedded, isolated CPython (its `._pth` file
-   restricts `sys.path` to just `python312.zip` and its own directory, and skips `site`
-   entirely) — it does **not** touch or conflict with any Python you have separately
-   installed or `pip install`ed system-wide.
+This fetches only the headers, the NGX static library and the license. `deps/dlss-sdk/` is git-ignored:
+the SDK is under NVIDIA's license, so it must not be committed. CMake then builds
+`stremio_fg.dll` and copies it next to `stremio.exe`. Without the SDK, CMake prints
+a warning and skips it.
 
-   (Default SVP4 install path: `C:\Program Files\SVP 4`.) `deps/vapoursynth/` is
-   git-ignored — it's a local, per-machine copy, not part of the source tree.
-3. Build normally. `deploy_windows.js` checks for all 12 files and, if present, copies
-   them straight into `dist\win-x64` next to `stremio.exe` (not into `portable_config` —
-   that's deliberate: both `profile-manager.lua`'s availability probe and mpv's own
-   delay-load resolve `VSScript.dll` by searching the exe's own directory and `PATH`,
-   never `portable_config`). If any file is missing, it logs which one and skips
-   bundling entirely rather than shipping a half-working SVP setup.
+The bridge can be tested without mpv: `cmake -S src/fg -B build-fg -G Ninja` from a
+VS x64 developer prompt, then `build-fg\stremio_fg_smoke.exe <folder with
+nvngx_dlssg.dll> 2`. It pushes a moving square through DLSS-G and checks that each
+generated frame lands between the two real frames.
 
-x64 only — `deps/vapoursynth/` isn't consulted at all for `--x86` builds.
+### 9b. libmpv with vf_dlssfg
 
-> MVTools (the `core.mv` fallback path inside `svp_anime.vpy`, used if the primary SVP
-> path throws) isn't covered by the above and isn't bundled either; SVP's own `svpflow`
-> plugin is the primary path and works without it.
+Nothing to do for a normal build: the `deps/libmpv` submodule points at
+[GARYTJ29/libmpv](https://github.com/GARYTJ29/libmpv), whose x86_64
+`libmpv-2.dll.rar` already contains the filter. Unpack it as before (step 2).
+It is mpv `v0.39.0-502-ge52f9758`, the same version as the stock DLL, so the
+client API, the exports (all 54 `mpv_*`) and `mpv.lib` are unchanged. The
+source and build recipe are in `deps/libmpv/x86_64/DLSS-FG-BUILD.md`.
+
+Rebuild it only when the filter changes. Build in WSL (Ubuntu 24.04) with
+[mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake), the same
+toolchain the stock DLL came from:
+
+```powershell
+wsl --install -d Ubuntu-24.04
+# inside Ubuntu: the apt/pip packages listed in mpv-winbuild-cmake's README
+wsl -d Ubuntu-24.04 --cd /root -- bash /mnt/c/<repo>/utils/fg/build-libmpv.sh /mnt/c/<repo>
+```
+
+The first run builds GCC and every dependency (1-3 h); later runs only rebuild
+mpv. Cap WSL first (`%USERPROFILE%\.wslconfig`: `[wsl2]` `memory=8GB`,
+`swap=8GB`): an uncapped build hung the VM, and the script also limits itself to
+6 cores, because more ran the compiler out of memory. Two patches are applied:
+`utils/fg/mpv-compat-deps.patch` (this 2024 mpv against current FFmpeg 8 and
+ANGLE) and `utils/fg/mpv-vf_dlssfg.patch` (the filter). The output lands in
+`deps/libmpv-fg/x86_64/`. To publish it, pack it into the submodule with
+`Rar a -m5 -ep deps/libmpv/x86_64/libmpv-2.dll.rar deps/libmpv-fg/x86_64/libmpv-2.dll`,
+copy `libmpv.dll.a` next to it, commit and push in `deps/libmpv`, then commit the
+submodule bump here.
+
+To change the filter, edit `deps/mpv` (a checkout of that commit with both
+patches applied), then regenerate the filter patch from inside `deps/mpv`:
+`git add -A && git diff --cached -- filters meson.build video/filter > ../../utils/fg/mpv-vf_dlssfg.patch && git reset -q`.
+
+### 9c. nvngx_dlssg.dll (each user)
+
+Copy NVIDIA's `nvngx_dlssg.dll` next to `stremio.exe`. It ships in NVIDIA's public
+DLSS SDK (`lib/Windows_x86_64/rel/` in <https://github.com/NVIDIA/DLSS>) and with
+any game that supports DLSS Frame Generation. Restart Stremio and the FG button
+appears in the player control bar (`Ctrl+S` cycles it).
+
+For development builds this happens automatically: `deploy_windows.js` copies it
+from `deps/dlss-sdk/lib/Windows_x86_64/rel/` (fetched in step 9a, git-ignored) into
+`dist/win-<arch>/` on every deploy. If the file isn't there, that step is skipped.
+
+> **Debugging:** set `DEBUG_LOG = true` in `portable_config/script-opts/debug.conf`,
+> replay, and search `portable_config/mpv-debug.log` for `[FG]` (profile-manager's
+> decisions) and `dlssfg` (the filter and bridge). When DLSS-G can't run, the filter
+> logs `frame generation off: <reason>` and passes video through unchanged; the
+> button then hides itself. Common reasons: the GPU isn't an RTX 40/50, hardware
+> GPU scheduling is off, frames aren't d3d11va (software decoding, or a CPU `lavfi`
+> filter placed before it), or the video is HLG.
 
 ## 10. Build
 
@@ -414,5 +407,5 @@ line and just delete `build\Release` (or `build\Debug`) plus `dist\`.
 | NsProcess plugin | WINDOWS.md mentions it exists, not how to install | copy into NSIS install dir (step 6) |
 | Stray CMake output cluttering `build/` | not documented | see step 11 — clean only the generated files, never the whole folder |
 | `dist\win-x64` disappearing after build | not documented | likely AV quarantine — see the note in step 10 |
-| SVP frame interpolation deps not vendored | not documented | copy into `deps/vapoursynth/` yourself (step 9); build/runtime both degrade gracefully without it |
+| Frame generation needs NVIDIA bits that can't be vendored | n/a | fetch the DLSS SDK; the user supplies `nvngx_dlssg.dll` (step 9); build/runtime both degrade gracefully without them |
 | Anime4K shaders ship zipped, extract folder is git-ignored | not documented | unpack `anime4k-High-end.zip` into `portable_config/` before building (step 2) |

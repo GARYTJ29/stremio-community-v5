@@ -132,13 +132,9 @@
       localStorage.getItem("kai-anime4k-preset") ||
       "optimized";
 
-    const svpEnabled =
-      window.MpvSettings?.getSvpEnabled?.() ??
-      localStorage.getItem("kai-svp-enabled") !== "false"; // Default true
-
-    const svpGlobal =
-      window.MpvSettings?.getSvpGlobal?.() ??
-      localStorage.getItem("kai-svp-global") === "true"; // Default false
+    // Last choice on the FG button (webmods/UI/fg-toggle.js): 1 = off.
+    const fgMultiplier =
+      parseInt(localStorage.getItem("kai-fg-multiplier") || "1", 10) || 1;
 
     const colorProfile =
       window.MpvSettings?.getColorProfile?.() ||
@@ -169,8 +165,7 @@
       content_type: contentType || "unknown", // "movie" or "series"
       hdr_passthrough: hdrPassthrough,
       shader_preset: shaderPreset,
-      svp_enabled: svpEnabled,
-      svp_global: svpGlobal,
+      fg_multiplier: fgMultiplier,
       color_profile: colorProfile,
       icc_profile: iccProfile,
       // New fields
@@ -187,7 +182,7 @@
       metadata,
     ]);
     console.log(
-      `[MPV Bridge] Sent: ${imdbId} → anime:${isAnime}, Type:${contentType}, Audio:${audioPreset}, HDR:${hdrPassthrough} (Peak:${targetPeak}), Shaders:${shaderPreset}, SVP:${svpEnabled} (Global:${svpGlobal}), Color:${colorProfile}, ICC:${iccProfile}, Ultrawide:${ultrawideZoom}`,
+      `[MPV Bridge] Sent: ${imdbId} → anime:${isAnime}, Type:${contentType}, Audio:${audioPreset}, HDR:${hdrPassthrough} (Peak:${targetPeak}), Shaders:${shaderPreset}, FG:${fgMultiplier}x, Color:${colorProfile}, ICC:${iccProfile}, Ultrawide:${ultrawideZoom}`,
     );
   }
 

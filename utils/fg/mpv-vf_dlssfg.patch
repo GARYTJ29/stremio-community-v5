@@ -1,0 +1,545 @@
+diff --git a/filters/user_filters.c b/filters/user_filters.c
+index 73b6e3c..4fa6586 100644
+--- a/filters/user_filters.c
++++ b/filters/user_filters.c
+@@ -99,6 +99,7 @@ const struct mp_user_filter_entry *vf_list[] = {
+ #endif
+ #if HAVE_D3D_HWACCEL
+     &vf_d3d11vpp,
++    &vf_dlssfg,
+ #endif
+ #if (HAVE_GL && HAVE_EGL) || HAVE_VULKAN
+     &vf_gpu,
+diff --git a/filters/user_filters.h b/filters/user_filters.h
+index 639ffe7..d065aac 100644
+--- a/filters/user_filters.h
++++ b/filters/user_filters.h
+@@ -35,5 +35,6 @@ extern const struct mp_user_filter_entry vf_format;
+ extern const struct mp_user_filter_entry vf_vdpaupp;
+ extern const struct mp_user_filter_entry vf_vavpp;
+ extern const struct mp_user_filter_entry vf_d3d11vpp;
++extern const struct mp_user_filter_entry vf_dlssfg;
+ extern const struct mp_user_filter_entry vf_fingerprint;
+ extern const struct mp_user_filter_entry vf_gpu;
+diff --git a/meson.build b/meson.build
+index 57b8e89..51bab44 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1379,7 +1379,8 @@ d3d_hwaccel = get_option('d3d-hwaccel').require(
+ features += {'d3d-hwaccel': d3d_hwaccel.allowed()}
+ if features['d3d-hwaccel']
+     sources += files('video/d3d.c',
+-                     'video/filter/vf_d3d11vpp.c')
++                     'video/filter/vf_d3d11vpp.c',
++                     'video/filter/vf_dlssfg.c')
+ endif
+ 
+ if features['d3d-hwaccel'] and features['egl-angle']
+diff --git a/video/filter/stremio_fg.h b/video/filter/stremio_fg.h
+new file mode 100644
+index 0000000..ea2308e
+--- /dev/null
++++ b/video/filter/stremio_fg.h
+@@ -0,0 +1,106 @@
++/*
++ * stremio_fg: DLSS Frame Generation bridge for mpv's vf_dlssfg filter.
++ *
++ * This header is the only contract between libmpv (built with MinGW/clang) and
++ * stremio_fg.dll (built with MSVC, links NVIDIA's NGX static library). It is
++ * plain C with COM pointers, so either side can be rebuilt independently.
++ * Bump SFG_API_VERSION on any incompatible change.
++ *
++ * The bridge never ships NVIDIA's runtime. NGX loads nvngx_dlssg.dll from
++ * sfg_create_info.runtime_dir; if it is missing, sfg_create() fails and the
++ * filter passes video through unchanged.
++ *
++ * Licensed under GPL-3.0-or-later, like the rest of this repository. Parts of
++ * the NGX integration are adapted from Veyra-NRVideo; see veyra/NOTICE.md.
++ */
++#ifndef STREMIO_FG_H
++#define STREMIO_FG_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define SFG_API_VERSION 1
++
++#if defined(STREMIO_FG_BUILD)
++#define SFG_EXPORT __declspec(dllexport)
++#else
++#define SFG_EXPORT
++#endif
++
++struct ID3D11Device;
++struct ID3D11Texture2D;
++
++typedef struct sfg_context sfg_context;
++
++enum sfg_log_level {
++    SFG_LOG_ERROR = 0,
++    SFG_LOG_WARN = 1,
++    SFG_LOG_INFO = 2,
++    SFG_LOG_DEBUG = 3,
++};
++
++typedef void (*sfg_log_fn)(void *user, int level, const char *message);
++
++enum sfg_colorspace {
++    SFG_CSP_BT709 = 0,      // SDR, BT.709 matrix, gamma 2.2
++    SFG_CSP_BT601 = 1,      // SDR, BT.601 matrix, gamma 2.2
++    SFG_CSP_BT2020_PQ = 2,  // HDR10, BT.2020 matrix, PQ
++};
++
++typedef struct sfg_create_info {
++    int api_version;              // must be SFG_API_VERSION
++    struct ID3D11Device *device;  // mpv's D3D11 device (multithread-protected)
++    const wchar_t *runtime_dir;   // folder holding nvngx_dlssg.dll
++    int width, height;            // visible video size (decoder textures may be padded)
++    int dxgi_format;              // DXGI_FORMAT_NV12 (103) or DXGI_FORMAT_P010 (104)
++    int colorspace;               // enum sfg_colorspace
++    int full_range;               // 1 if the YUV input uses full range
++    int multiplier;               // requested output multiplier, 2..6
++    sfg_log_fn log;               // optional
++    void *log_user;
++} sfg_create_info;
++
++// Number of frames the runtime can output per real frame (2 = 2x), or 0 if
++// DLSS-G is unavailable. Reports a reason through info->log. Fills
++// *max_multiplier when non-NULL. Does not keep any state.
++SFG_EXPORT int sfg_probe(const sfg_create_info *info, int *max_multiplier);
++
++// Creates a session. The effective multiplier may be lower than requested;
++// read it back with sfg_multiplier(). Returns NULL on failure.
++SFG_EXPORT sfg_context *sfg_create(const sfg_create_info *info);
++
++SFG_EXPORT int sfg_multiplier(const sfg_context *ctx);
++
++// Submits one real frame (texture + array slice, as mpv's IMGFMT_D3D11 holds
++// it) and writes the frames that go between the previous real frame and this
++// one into out[0..nout-1], oldest first. The output textures must match the
++// input format and size and have D3D11_BIND_RENDER_TARGET.
++//
++// All synchronization is GPU-side on the device's immediate context, so the
++// outputs are safe to render as soon as this returns.
++//
++// Returns the number of frames generated: 0 for the first frame after
++// creation or when `reset` is set (scene cut, seek), multiplier-1 otherwise,
++// or a negative value on failure (the session is then unusable).
++SFG_EXPORT int sfg_push(sfg_context *ctx, struct ID3D11Texture2D *texture,
++                        int array_slice, int reset,
++                        struct ID3D11Texture2D *const *out, int nout);
++
++SFG_EXPORT void sfg_destroy(sfg_context *ctx);
++
++// Function-pointer table for callers that LoadLibrary() the bridge.
++typedef int (*sfg_probe_fn)(const sfg_create_info *, int *);
++typedef sfg_context *(*sfg_create_fn)(const sfg_create_info *);
++typedef int (*sfg_multiplier_fn)(const sfg_context *);
++typedef int (*sfg_push_fn)(sfg_context *, struct ID3D11Texture2D *, int, int,
++                           struct ID3D11Texture2D *const *, int);
++typedef void (*sfg_destroy_fn)(sfg_context *);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/video/filter/vf_dlssfg.c b/video/filter/vf_dlssfg.c
+new file mode 100644
+index 0000000..8e2817a
+--- /dev/null
++++ b/video/filter/vf_dlssfg.c
+@@ -0,0 +1,390 @@
++/*
++ * vf_dlssfg: DLSS Frame Generation for d3d11va frames.
++ *
++ * The heavy lifting lives in stremio_fg.dll (MSVC, NVIDIA NGX), loaded at
++ * runtime; this filter only moves frames and timestamps. If the bridge or
++ * NVIDIA's nvngx_dlssg.dll is missing, or frames are not d3d11va hardware
++ * frames, video passes through unchanged.
++ *
++ * Per real frame N the filter emits the generated frames between N-1 and N,
++ * then N itself. Frame N-1 already went out, so this adds no extra latency
++ * beyond the one frame DLSS-G needs as history.
++ *
++ * This file is part of mpv, and is distributed under the same terms
++ * (see vf_d3d11vpp.c); stremio-community-v5 builds mpv as GPL.
++ */
++
++#include <math.h>
++#include <windows.h>
++#include <d3d11.h>
++
++#include <libavutil/hwcontext.h>
++#include <libavutil/hwcontext_d3d11va.h>
++
++#include "common/common.h"
++#include "common/msg.h"
++#include "filters/filter.h"
++#include "filters/filter_internal.h"
++#include "filters/user_filters.h"
++#include "options/m_option.h"
++#include "osdep/io.h"
++#include "video/hwdec.h"
++#include "video/mp_image.h"
++#include "video/mp_image_pool.h"
++
++#include "stremio_fg.h"
++
++#define MAX_MUL 6
++
++struct opts {
++    int multiplier;
++    char *bridge;
++    char *runtime_dir;
++};
++
++struct priv {
++    struct opts *opts;
++
++    HMODULE lib;
++    sfg_probe_fn probe;
++    sfg_create_fn create;
++    sfg_multiplier_fn get_multiplier;
++    sfg_push_fn push;
++    sfg_destroy_fn destroy;
++    wchar_t *runtime_dir;
++
++    AVBufferRef *av_device_ref;
++    ID3D11Device *device;
++    AVBufferRef *hw_pool;
++
++    sfg_context *fg;
++    bool disabled;             // permanent passthrough (missing pieces / failure)
++    struct mp_image_params params;
++    int mul;
++
++    bool have_prev;
++    double prev_pts;
++
++    struct mp_image *queue[MAX_MUL];
++    int queued;
++};
++
++static void fg_log(void *user, int level, const char *msg)
++{
++    struct mp_filter *f = user;
++    static const int map[] = {MSGL_ERR, MSGL_WARN, MSGL_V, MSGL_DEBUG};
++    mp_msg(f->log, map[level < 0 ? 0 : level > 3 ? 3 : level], "%s\n", msg);
++}
++
++static void drop_queue(struct priv *p)
++{
++    for (int i = 0; i < p->queued; i++)
++        talloc_free(p->queue[i]);
++    p->queued = 0;
++}
++
++static void destroy_session(struct priv *p)
++{
++    if (p->fg)
++        p->destroy(p->fg);
++    p->fg = NULL;
++    p->have_prev = false;
++}
++
++static void disable(struct mp_filter *f, const char *why)
++{
++    struct priv *p = f->priv;
++    if (!p->disabled)
++        MP_WARN(f, "frame generation off: %s\n", why);
++    destroy_session(p);
++    p->disabled = true;
++}
++
++static bool load_bridge(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++    const char *name = p->opts->bridge && p->opts->bridge[0] ? p->opts->bridge : "stremio_fg.dll";
++    wchar_t *wname = mp_from_utf8(p, name);
++    p->lib = LoadLibraryW(wname);
++    if (!p->lib) {
++        MP_WARN(f, "%s not found\n", name);
++        return false;
++    }
++    p->probe = (sfg_probe_fn)(void *)GetProcAddress(p->lib, "sfg_probe");
++    p->create = (sfg_create_fn)(void *)GetProcAddress(p->lib, "sfg_create");
++    p->get_multiplier = (sfg_multiplier_fn)(void *)GetProcAddress(p->lib, "sfg_multiplier");
++    p->push = (sfg_push_fn)(void *)GetProcAddress(p->lib, "sfg_push");
++    p->destroy = (sfg_destroy_fn)(void *)GetProcAddress(p->lib, "sfg_destroy");
++    if (!p->probe || !p->create || !p->get_multiplier || !p->push || !p->destroy) {
++        MP_ERR(f, "%s is not a compatible frame generation bridge\n", name);
++        return false;
++    }
++
++    // NVIDIA's runtime is looked up next to the bridge unless told otherwise.
++    if (p->opts->runtime_dir && p->opts->runtime_dir[0]) {
++        p->runtime_dir = mp_from_utf8(p, p->opts->runtime_dir);
++    } else {
++        wchar_t path[MAX_PATH];
++        DWORD len = GetModuleFileNameW(p->lib, path, MAX_PATH);
++        if (!len || len >= MAX_PATH)
++            return false;
++        while (len && path[len - 1] != L'\\' && path[len - 1] != L'/')
++            len--;
++        path[len] = 0;
++        p->runtime_dir = talloc_memdup(p, path, (len + 1) * sizeof(wchar_t));
++    }
++    return true;
++}
++
++// Fills the colorimetry fields. Returns NULL on success, or why the bridge
++// can't take these frames.
++static const char *describe(const struct mp_image_params *par, sfg_create_info *ci)
++{
++    if (par->imgfmt != IMGFMT_D3D11)
++        return "frames are not d3d11va (software or copy-back decoding)";
++    if (par->hw_subfmt == IMGFMT_NV12) {
++        ci->dxgi_format = DXGI_FORMAT_NV12;
++    } else if (par->hw_subfmt == IMGFMT_P010) {
++        ci->dxgi_format = DXGI_FORMAT_P010;
++    } else {
++        return "unsupported surface format (only NV12 and P010)";
++    }
++    ci->full_range = par->repr.levels == PL_COLOR_LEVELS_FULL;
++    if (par->color.transfer == PL_COLOR_TRC_PQ) {
++        ci->colorspace = SFG_CSP_BT2020_PQ;
++    } else if (par->color.transfer == PL_COLOR_TRC_HLG) {
++        return "HLG video is not supported";
++    } else if (par->repr.sys == PL_COLOR_SYSTEM_BT_601) {
++        ci->colorspace = SFG_CSP_BT601;
++    } else {
++        ci->colorspace = SFG_CSP_BT709;
++    }
++    ci->width = par->w;
++    ci->height = par->h;
++    return NULL;
++}
++
++// (Re)creates the session for the current params. false = pass through.
++static bool ensure_session(struct mp_filter *f, struct mp_image *img)
++{
++    struct priv *p = f->priv;
++    if (p->fg && mp_image_params_static_equal(&p->params, &img->params))
++        return true;
++    destroy_session(p);
++    p->params = img->params;
++
++    sfg_create_info ci = {
++        .api_version = SFG_API_VERSION,
++        .device = (struct ID3D11Device *)p->device,
++        .runtime_dir = p->runtime_dir,
++        .multiplier = p->opts->multiplier,
++        .log = fg_log,
++        .log_user = f,
++    };
++    const char *unsupported = describe(&img->params, &ci);
++    if (unsupported) {
++        disable(f, unsupported);
++        return false;
++    }
++
++    p->fg = p->create(&ci);
++    if (!p->fg) {
++        disable(f, "DLSS-G session could not be created (see log)");
++        return false;
++    }
++    p->mul = MPMIN(p->get_multiplier(p->fg), MAX_MUL);
++    MP_INFO(f, "DLSS frame generation %dx at %dx%d\n", p->mul, ci.width, ci.height);
++    return true;
++}
++
++static struct mp_image *alloc_out(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++    if (!mp_update_av_hw_frames_pool(&p->hw_pool, p->av_device_ref, IMGFMT_D3D11, p->params.hw_subfmt,
++                                     p->params.w, p->params.h, false))
++        return NULL;
++    // Dynamic pool (no initial size): every frame is its own texture, which
++    // the video processor writes as a render target.
++    AVHWFramesContext *fctx = (void *)p->hw_pool->data;
++    AVD3D11VAFramesContext *d3d = fctx->hwctx;
++    d3d->BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++
++    AVFrame *av_frame = av_frame_alloc();
++    MP_HANDLE_OOM(av_frame);
++    struct mp_image *img = NULL;
++    if (av_hwframe_get_buffer(p->hw_pool, av_frame, 0) >= 0)
++        img = mp_image_from_av_frame(av_frame);
++    av_frame_free(&av_frame);
++    return img;
++}
++
++// Builds the generated frames for `img` (all or none) and queues them,
++// followed by img itself.
++static void generate(struct mp_filter *f, struct mp_image *img)
++{
++    struct priv *p = f->priv;
++    const double pts = img->pts;
++    const double gap = pts - p->prev_pts;
++    // Seeks, pauses and broken timestamps restart the history.
++    const bool reset = !p->have_prev || pts == MP_NOPTS_VALUE || p->prev_pts == MP_NOPTS_VALUE ||
++                       !(gap > 0) || gap > 0.5;
++    const int n = p->mul - 1;
++
++    struct mp_image *gen[MAX_MUL] = {0};
++    ID3D11Texture2D *tex[MAX_MUL] = {0};
++    for (int i = 0; i < n; i++) {
++        if (!(gen[i] = alloc_out(f))) {
++            for (int j = 0; j < i; j++)
++                talloc_free(gen[j]);
++            disable(f, "could not allocate output frames");
++            p->queue[p->queued++] = img;
++            return;
++        }
++        tex[i] = (ID3D11Texture2D *)gen[i]->planes[0];
++    }
++
++    const int made = p->push(p->fg, (struct ID3D11Texture2D *)img->planes[0], (int)(intptr_t)img->planes[1],
++                             reset, (struct ID3D11Texture2D *const *)tex, n);
++    if (made < 0) {
++        for (int i = 0; i < n; i++)
++            talloc_free(gen[i]);
++        disable(f, "DLSS-G evaluation failed (see log)");
++        p->queue[p->queued++] = img;
++        return;
++    }
++
++    const double dur = img->pkt_duration > 0 ? img->pkt_duration / p->mul : 0;
++    for (int i = 0; i < n; i++) {
++        if (i >= made) {
++            talloc_free(gen[i]);
++            continue;
++        }
++        mp_image_copy_attributes(gen[i], img);
++        gen[i]->pts = p->prev_pts + gap * (i + 1) / p->mul;
++        gen[i]->pkt_duration = dur;
++        p->queue[p->queued++] = gen[i];
++    }
++    if (made > 0)
++        img->pkt_duration = dur;
++    p->queue[p->queued++] = img;
++    p->prev_pts = pts;
++    p->have_prev = true;
++}
++
++static void vf_dlssfg_process(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++
++    if (p->queued) {
++        if (!mp_pin_in_needs_data(f->ppins[1]))
++            return;
++        mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, p->queue[0]));
++        p->queued--;
++        memmove(&p->queue[0], &p->queue[1], p->queued * sizeof(p->queue[0]));
++        return;
++    }
++
++    if (!mp_pin_can_transfer_data(f->ppins[1], f->ppins[0]))
++        return;
++    struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
++    if (frame.type != MP_FRAME_VIDEO) {
++        if (frame.type == MP_FRAME_EOF)
++            p->have_prev = false;
++        mp_pin_in_write(f->ppins[1], frame);
++        return;
++    }
++    struct mp_image *img = frame.data;
++
++    if (p->disabled || p->opts->multiplier < 2 || !ensure_session(f, img)) {
++        mp_pin_in_write(f->ppins[1], frame);
++        return;
++    }
++    generate(f, img);
++    mp_filter_internal_mark_progress(f);
++}
++
++static void vf_dlssfg_reset(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++    drop_queue(p);
++    p->have_prev = false;
++}
++
++static void vf_dlssfg_destroy(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++    drop_queue(p);
++    destroy_session(p);
++    av_buffer_unref(&p->hw_pool);
++    av_buffer_unref(&p->av_device_ref);
++    // The bridge stays loaded: NVIDIA's runtime does not like being unloaded
++    // and reloaded within one process, and toggling the filter would do that.
++}
++
++static const struct mp_filter_info vf_dlssfg_filter = {
++    .name = "dlssfg",
++    .process = vf_dlssfg_process,
++    .reset = vf_dlssfg_reset,
++    .destroy = vf_dlssfg_destroy,
++    .priv_size = sizeof(struct priv),
++};
++
++static struct mp_filter *vf_dlssfg_create(struct mp_filter *parent, void *options)
++{
++    struct mp_filter *f = mp_filter_create(parent, &vf_dlssfg_filter);
++    if (!f) {
++        talloc_free(options);
++        return NULL;
++    }
++    mp_filter_add_pin(f, MP_PIN_IN, "in");
++    mp_filter_add_pin(f, MP_PIN_OUT, "out");
++
++    struct priv *p = f->priv;
++    p->opts = talloc_steal(p, options);
++
++    // From here on, problems mean passthrough rather than a failed filter, so
++    // toggling FG on an unsupported setup never breaks playback.
++    if (!load_bridge(f)) {
++        disable(f, "bridge not available");
++        return f;
++    }
++
++    struct mp_stream_info *info = mp_filter_find_stream_info(f);
++    if (!info || !info->hwdec_devs) {
++        disable(f, "no hardware decoding device");
++        return f;
++    }
++    struct hwdec_imgfmt_request req = {.imgfmt = IMGFMT_D3D11, .probing = false};
++    hwdec_devices_request_for_img_fmt(info->hwdec_devs, &req);
++    struct mp_hwdec_ctx *hwctx =
++        hwdec_devices_get_by_imgfmt_and_type(info->hwdec_devs, IMGFMT_D3D11, AV_HWDEVICE_TYPE_D3D11VA);
++    if (!hwctx || !hwctx->av_device_ref) {
++        disable(f, "needs hwdec=d3d11va");
++        return f;
++    }
++    p->av_device_ref = av_buffer_ref(hwctx->av_device_ref);
++    AVHWDeviceContext *avhw = (void *)p->av_device_ref->data;
++    p->device = ((AVD3D11VADeviceContext *)avhw->hwctx)->device;
++    return f;
++}
++
++#define OPT_BASE_STRUCT struct opts
++static const m_option_t vf_opts_fields[] = {
++    {"multiplier", OPT_INT(multiplier), M_RANGE(1, MAX_MUL)},
++    {"bridge", OPT_STRING(bridge)},
++    {"runtime-dir", OPT_STRING(runtime_dir)},
++    {0}
++};
++
++const struct mp_user_filter_entry vf_dlssfg = {
++    .desc = {
++        .description = "DLSS Frame Generation (d3d11va, NVIDIA RTX 40+)",
++        .name = "dlssfg",
++        .priv_size = sizeof(OPT_BASE_STRUCT),
++        .priv_defaults = &(const OPT_BASE_STRUCT) {
++            .multiplier = 2,
++        },
++        .options = vf_opts_fields,
++    },
++    .create = vf_dlssfg_create,
++};

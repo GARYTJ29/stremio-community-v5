@@ -32,9 +32,9 @@
 
   const PLAYER_ROUTE = "#/player";
   const PAUSE_PROP = "pause";
-  // Same reasoning as svp-toggle's fallback: if the web UI's own observation of
-  // "pause" never reaches us, ask for it ourselves - but only once per page load,
-  // since the shell re-registers with mpv on every call.
+  // Fallback: if the web UI's own observation of "pause" never reaches us, ask
+  // for it ourselves - but only once per page load, since the shell
+  // re-registers with mpv on every call.
   const PAUSE_FALLBACK_MS = 15000;
   const IDLE_TICK_MS = 5000;
   const TOAST_MS = 2600;
